@@ -1,0 +1,33 @@
+# Imagem para a Vercel (Container Runtime). Para VPS/Dokploy, use o Dockerfile.
+# Passo a passo em docs/DEPLOY-VERCEL.md
+FROM node:22-slim AS builder
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+
+FROM node:22-slim
+WORKDIR /app
+# O libsql (Rust) valida o TLS do Turso com os certificados do sistema; a imagem slim nao os traz.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates \
+  && update-ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
+ENV NODE_ENV=production
+ENV HOST=0.0.0.0
+ENV PORT=3000
+ENV PULSO_DISABLE_WHATSAPP_QR=1
+# A base SUS e reconstruivel e nao persiste na Vercel.
+ENV PULSO_SUS_DB_PATH=/tmp/pulso/sus.sqlite
+ENV PULSO_DATASUS_DIR=/tmp/pulso/datasus
+COPY --from=builder /app/package*.json ./
+RUN npm ci --omit=dev && npm install --no-save --omit=dev libsql@0.5.29 && npm cache clean --force
+COPY --from=builder /app/server ./server
+COPY --from=builder /app/scripts ./scripts
+COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/public ./public
+RUN mkdir -p /app/data && chown -R node:node /app/data
+USER node
+EXPOSE 3000
+CMD ["node", "server/index.mjs"]
