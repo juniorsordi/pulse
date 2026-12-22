@@ -583,6 +583,9 @@ export function createWhatsAppService(db, { dataDir = process.env.PULSO_WHATSAPP
   }
 
   async function connect(clinicId) {
+    if (process.env.PULSO_DISABLE_WHATSAPP_QR === "1") {
+      throw Object.assign(new Error("WhatsApp por QR Code desativado neste ambiente."), { status: 400 });
+    }
     getConnection(clinicId);
     let s = sessions.get(clinicId);
     if (s && (s.status === "connecting" || s.status === "connected" || s.status === "qr")) return baileysState(clinicId);

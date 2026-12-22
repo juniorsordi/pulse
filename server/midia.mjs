@@ -4,6 +4,7 @@ import path from "node:path";
 import { createActiveClinicMiddleware, createRequireAuth, hasAccess } from "./auth.mjs";
 import { makeId, safeJsonParse } from "./db.mjs";
 import { audit } from "./security.mjs";
+import { removeFile, s3Enabled, saveFile, sendStoredFile } from "./storage.mjs";
 
 /*
  * Fotos públicas da clínica: logo, capa do site, galeria e foto dos profissionais,
@@ -33,7 +34,7 @@ export function ensureMidiaSchema(db) {
 
 /** Arquivos em /midia: imagem pura, sem rodar nada. */
 export function createMidiaStatic(midiaDir) {
-  fs.mkdirSync(midiaDir, { recursive: true });
+  if (!s3Enabled()) fs.mkdirSync(midiaDir, { recursive: true });
   const servir = express.static(midiaDir, {
     maxAge: "1d",
     index: false,
@@ -46,7 +47,15 @@ export function createMidiaStatic(midiaDir) {
   });
   return (req, res, next) => {
     if (!/^\/[\w-]+\/img_[\w-]+\.(jpg|png|webp)$/.test(req.path)) return res.status(404).end();
-    return servir(req, res, next);
+    if (!s3Enabled()) return servir(req, res, next);
+    // O bucket continua privado: a foto publica passa pelo servidor.
+    res.type(path.extname(req.path));
+    res.set({ "Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; sandbox" });
+    return sendStoredFile(res, "midia", midiaDir, path.join(midiaDir, req.path))
+      .then((found) => {
+        if (!found) res.set("Cache-Control", "no-store").status(404).end();
+      })
+      .catch(next);
   };
 }
 
@@ -57,7 +66,7 @@ export function createMidiaRouter(db, { midiaDir }) {
   router.use(createRequireAuth(db));
   router.use(createActiveClinicMiddleware(db));
 
-  const salvar = (req, res) => {
+  const salvar = async (req, res) => {
     const f = req.body?.file || {};
     const ext = TIPOS[f.mime];
     if (!ext) {
@@ -75,9 +84,8 @@ export function createMidiaRouter(db, { midiaDir }) {
     }
     const pasta = req.clinic.id.replace(/[^\w-]/g, "");
     const dir = path.join(midiaDir, pasta);
-    fs.mkdirSync(dir, { recursive: true });
     const nome = `${makeId("img")}${ext}`;
-    fs.writeFileSync(path.join(dir, nome), buf);
+    await saveFile("midia", midiaDir, path.join(dir, nome), buf, f.mime);
     return `/midia/${pasta}/${nome}`;
   };
 
@@ -86,7 +94,9 @@ export function createMidiaRouter(db, { midiaDir }) {
     const pasta = req.clinic.id.replace(/[^\w-]/g, "");
     if (!url || !String(url).startsWith(`/midia/${pasta}/`)) return;
     const fp = path.resolve(midiaDir, String(url).replace(/^\/midia\//, ""));
-    if (fp.startsWith(path.resolve(midiaDir) + path.sep)) fs.rmSync(fp, { force: true });
+    if (!fp.startsWith(path.resolve(midiaDir) + path.sep)) return;
+    // Foto antiga que nao sair nao deve impedir a troca.
+    removeFile("midia", midiaDir, fp).catch((err) => console.error(err.message));
   };
 
   const negar = (res, msg = "Só a gestão troca as fotos da clínica.") => res.status(403).json({ error: msg, code: "ROLE_FORBIDDEN" });
@@ -109,7 +119,7 @@ export function createMidiaRouter(db, { midiaDir }) {
   });
 
   // Trocar logo, capa, colocar na galeria ou trocar a foto de um profissional.
-  router.post("/", (req, res) => {
+  router.post("/", async (req, res) => {
     const alvo = String(req.body?.alvo || "");
     if (!["logo", "capa", "galeria", "profissional"].includes(alvo)) return res.status(400).json({ error: "Diga onde a foto vai.", code: "INVALID_TARGET" });
     if (!hasAccess(req)) return negar(res);
@@ -122,7 +132,7 @@ export function createMidiaRouter(db, { midiaDir }) {
     if (alvo === "galeria" && safeJsonParse(clinic.gallery_json, []).length >= MAX_GALERIA) {
       return res.status(400).json({ error: `A galeria tem no máximo ${MAX_GALERIA} fotos. Tire uma antes.`, code: "GALLERY_FULL" });
     }
-    const url = salvar(req, res);
+    const url = await salvar(req, res);
     if (!url) return undefined;
     const agora = new Date().toISOString();
     if (alvo === "logo") {
@@ -163,8 +173,8 @@ export function createMidiaRouter(db, { midiaDir }) {
   });
 
   // Minha foto: cada pessoa troca a própria. Quem atende troca também a foto pública do site.
-  router.post("/minha-foto", (req, res) => {
-    const url = salvar(req, res);
+  router.post("/minha-foto", async (req, res) => {
+    const url = await salvar(req, res);
     if (!url) return undefined;
     const u = db.prepare("SELECT avatar_url FROM users WHERE id = ?").get(req.user.id);
     apagarAntiga(req, u?.avatar_url);

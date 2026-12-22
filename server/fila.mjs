@@ -6,6 +6,7 @@
  * - Exames: pedido pelo profissional, recepcao registra a chegada, profissional avalia e deixa
  *   um recado para a recepcao; a recepcao ve a situacao e o recado, nunca o resultado.
  */
+import { removeFile, saveFile, sendStoredFile } from "./storage.mjs";
 import crypto from "node:crypto";
 import express from "express";
 import fs from "node:fs";
@@ -37,13 +38,18 @@ function fileLooksRight(mime, buf) {
 }
 
 /** Arquivo de paciente servido sem poder rodar nada: caixa de areia e sem adivinhar tipo. */
-function sendPatientFile(res, fp, mime, name) {
+async function sendPatientFile(res, root, fp, mime, name) {
   res.setHeader("Content-Type", mime || "application/octet-stream");
   res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(name || "arquivo")}"`);
   res.setHeader("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; sandbox");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Cache-Control", "private, no-store");
-  return res.sendFile(fp);
+  // No S3 a chave parte da pasta de exames, inclusive para anexos (exames/anexos/...).
+  const found = await sendStoredFile(res, "exames", root, fp);
+  if (!found) {
+    res.removeHeader("Content-Disposition");
+    res.status(404).json({ error: "Arquivo não encontrado.", code: "NOT_FOUND" });
+  }
 }
 
 /** Campos que so a equipe clinica (e a gestao) enxerga. */
@@ -740,7 +746,7 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
   });
 
   /** Resultado chegou (com ou sem arquivo). Quem anexa nao precisa ver o conteudo depois. */
-  router.post("/exames/:id/chegou", (req, res) => {
+  router.post("/exames/:id/chegou", async (req, res) => {
     if (!hasAccess(req, "recepcao", "enfermagem", "profissional")) return deny(res);
     const e = getExam(req);
     if (!e) return res.status(404).json({ error: "Exame não encontrado.", code: "NOT_FOUND" });
@@ -754,9 +760,8 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
       if (!buf.length || buf.length > MAX_FILE_BYTES) return res.status(400).json({ error: "Arquivo vazio ou maior que 8 MB.", code: "INVALID_FILE" });
       if (!fileLooksRight(f.mime, buf)) return res.status(400).json({ error: "O arquivo não é o que diz ser.", code: "INVALID_FILE" });
       const dir = path.join(examesDir, req.clinic.id.replace(/[^\w-]/g, ""));
-      fs.mkdirSync(dir, { recursive: true });
       const fp = path.join(dir, `${e.id}${ext}`);
-      fs.writeFileSync(fp, buf);
+      await saveFile("exames", examesDir, fp, buf, f.mime);
       file = { name: cleanText(f.name || `resultado${ext}`, 120), path: fp, mime: f.mime };
     }
     const ts = nowIso();
@@ -774,8 +779,8 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
     if (!e || !e.file_path) return res.status(404).json({ error: "Sem arquivo.", code: "NOT_FOUND" });
     const root = path.resolve(examesDir);
     const fp = path.resolve(e.file_path);
-    if (!fp.startsWith(root + path.sep) || !fs.existsSync(fp)) return res.status(404).json({ error: "Arquivo não encontrado.", code: "NOT_FOUND" });
-    return sendPatientFile(res, fp, e.file_mime, e.file_name || "resultado");
+    if (!fp.startsWith(root + path.sep)) return res.status(404).json({ error: "Arquivo não encontrado.", code: "NOT_FOUND" });
+    return sendPatientFile(res, examesDir, fp, e.file_mime, e.file_name || "resultado");
   });
 
   // ---------------------------------------------------------------------------
@@ -802,7 +807,7 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
     return res.json({ anexos: rows.map((a) => ({ ...formatAnexo(a), mine: a.created_by_user === req.user.id })) });
   });
 
-  router.post("/anexos", (req, res) => {
+  router.post("/anexos", async (req, res) => {
     if (!hasClinicalAccess(req)) return deny(res, "Anexos do atendimento são feitos pela equipe clínica.");
     const body = req.body || {};
     const patient = db.prepare("SELECT id FROM patients WHERE id = ? AND clinic_id = ?").get(String(body.patientId || ""), req.clinic.id);
@@ -818,9 +823,8 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
     if (!fileLooksRight(f.mime, buf)) return res.status(400).json({ error: "O arquivo não é o que diz ser.", code: "INVALID_FILE" });
     const id = makeId("anx");
     const dir = path.join(anexosRoot, req.clinic.id.replace(/[^\w-]/g, ""));
-    fs.mkdirSync(dir, { recursive: true });
     const fp = path.join(dir, `${id}${ext}`);
-    fs.writeFileSync(fp, buf);
+    await saveFile("exames", examesDir, fp, buf, f.mime);
     const name = cleanText(String(f.name || "").replace(/[\u0000-\u001f\\/]/g, ""), 120) || `anexo${ext}`;
     db.prepare(`
       INSERT INTO anexos (id, clinic_id, patient_id, appointment_id, title, file_name, file_path, file_mime, size_bytes, created_by_user, created_by, created_at)
@@ -837,18 +841,19 @@ export function createFilaRouter(db, { requireAuth, activeClinic, examesDir, ai 
     if (!a) return res.status(404).json({ error: "Anexo não encontrado.", code: "NOT_FOUND" });
     const root = path.resolve(anexosRoot);
     const fp = path.resolve(a.file_path);
-    if (!fp.startsWith(root + path.sep) || !fs.existsSync(fp)) return res.status(404).json({ error: "Arquivo não encontrado.", code: "NOT_FOUND" });
-    return sendPatientFile(res, fp, a.file_mime, a.file_name);
+    if (!fp.startsWith(root + path.sep)) return res.status(404).json({ error: "Arquivo não encontrado.", code: "NOT_FOUND" });
+    return sendPatientFile(res, examesDir, fp, a.file_mime, a.file_name);
   });
 
-  router.delete("/anexos/:id", (req, res) => {
+  router.delete("/anexos/:id", async (req, res) => {
     if (!hasClinicalAccess(req)) return deny(res);
     const a = getAnexo(req);
     if (!a) return res.status(404).json({ error: "Anexo não encontrado.", code: "NOT_FOUND" });
     if (a.created_by_user !== req.user.id && !hasAccess(req, "gestao")) return deny(res, "Só quem anexou ou a gestão apaga este arquivo.");
-    db.prepare("DELETE FROM anexos WHERE id = ?").run(a.id);
+    // Apaga o arquivo antes: se o S3 falhar, o registro fica e da para tentar de novo.
     const fp = path.resolve(a.file_path);
-    if (fp.startsWith(path.resolve(anexosRoot) + path.sep)) fs.rmSync(fp, { force: true });
+    if (fp.startsWith(path.resolve(anexosRoot) + path.sep)) await removeFile("exames", examesDir, fp);
+    db.prepare("DELETE FROM anexos WHERE id = ?").run(a.id);
     audit(db, req, "patient.file_removed", { meta: { patientId: a.patient_id, anexoId: a.id } });
     return res.json({ ok: true });
   });

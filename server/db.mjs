@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
+import { openTurso } from "./turso.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_DB_PATH = path.resolve(__dirname, "..", "data", "pulso.sqlite");
@@ -493,17 +494,23 @@ CREATE INDEX IF NOT EXISTS idx_api_keys_hash ON api_keys(key_hash);
  * Abre e inicializa o banco SQLite nativo (node:sqlite) com todas as tabelas e indices.
  */
 export function openDatabase(dbPath = process.env.PULSO_DB_PATH || DEFAULT_DB_PATH) {
+  // Turso so substitui o banco padrao; caminhos explicitos (testes, PULSO_DB_PATH) seguem locais.
+  const remoteUrl = dbPath === DEFAULT_DB_PATH ? process.env.TURSO_DATABASE_URL : "";
+  if (remoteUrl && !process.env.PULSO_SECRET_KEY) {
+    // Sem isso cada instancia geraria uma chave diferente e os segredos ficariam ilegiveis.
+    throw new Error("Com TURSO_DATABASE_URL, defina tambem PULSO_SECRET_KEY (64 caracteres hex).");
+  }
   const isMemory = dbPath === ":memory:";
-  if (!isMemory) {
+  if (!isMemory && !remoteUrl) {
     const dir = path.dirname(dbPath);
     fs.mkdirSync(dir, { recursive: true });
   }
-  const db = new DatabaseSync(dbPath);
-  if (!isMemory) {
+  const db = remoteUrl ? openTurso(remoteUrl, process.env.TURSO_AUTH_TOKEN) : new DatabaseSync(dbPath);
+  if (!isMemory && !remoteUrl) {
     db.exec("PRAGMA journal_mode = WAL;");
   }
   db.exec("PRAGMA foreign_keys = ON;");
-  db.exec("PRAGMA busy_timeout = 5000;");
+  if (!remoteUrl) db.exec("PRAGMA busy_timeout = 5000;");
   db.exec(SCHEMA_SQL);
   // Paciente pode escolher pagar tudo na clínica (dinheiro, cartão ou Pix) em vez do sinal.
   ensureColumn(db, "clinics", "pay_at_clinic", "INTEGER NOT NULL DEFAULT 1");
